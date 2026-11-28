@@ -9,14 +9,18 @@
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { reloadLocal, updateGit, updateRegistry } from './apply.js'
+import { reloadLocal, updateGit, updateRelease, updateRegistry } from './apply.js'
 import { decideBuildApproval } from './approve.js'
 import { runBatch } from './batch.js'
 import { runCheck } from './check.js'
 import { CloneCache } from './clone-cache.js'
 import { readConfig, mergeConfig } from './config.js'
 import { describeFailure } from './diagnosis.js'
-import { readBundles, readInstalledCommits } from './profile.js'
+import { newestModification, readBundles, readInstalledCommits, readInstalledManifest, readSelection } from './profile.js'
+import { readManifest, restoreLockBlocks, writeExactResolution, writeFileResolution } from './profile-files.js'
+import { treeDigestOfDirectory } from './archive.js'
+import { readReleaseRecord } from './release-record.js'
+import { inspectReleaseAsset } from './release.js'
 import { CheckScheduler } from './schedule.js'
 import { parseDependency } from './spec.js'
 import { addTrusted, isTrusted, parseTrustedRepository } from './trust.js'
@@ -32,6 +36,8 @@ export class UpdaterService {
    * @param {{
    *   profileDir: string,
    *   cacheDir?: string,
+   *   backupDir?: string,
+   *   releaseInspector?: Function,
    *   pluginManager: object,
    *   config: () => object,
    *   writeConfig: (patch: object) => Promise<void>,
@@ -47,6 +53,14 @@ export class UpdaterService {
     this.emit = options.emit
     this.log = options.log ?? {}
     this.cache = new CloneCache({ directory: options.cacheDir ?? join(homedir(), '.dsh', 'plugin-updater', 'clones') })
+    this.backupDir = options.backupDir ?? join(homedir(), '.dsh', 'plugin-updater', 'backups')
+    // The release inspector is a seam for tests: it is the only part of a
+    // release check that reaches the network.
+    this.releaseInspector = options.releaseInspector ?? inspectReleaseAsset
+    this.releaseStage = options.releaseStage
+    // The running Harness version is a host fact read once: every release check
+    // needs it to judge compatibility, and it cannot change in this process.
+    this.hostVersion = undefined
     this.hostStart = Date.now()
     this.lastCheck = undefined
     this.restartRequired = []
@@ -68,6 +82,8 @@ export class UpdaterService {
     // A build approval the user still has to decide. The keys and the target
     // stay on the host; the client only names the candidate and the decision.
     this.pendingApprovals = new Map()
+    // Operations that write the profile are serialized across the service.
+    this.operationQueue = Promise.resolve()
     // The installation inventory is read once per host start: it cannot change
     // while the process runs.
     this.shipped = undefined
@@ -106,9 +122,19 @@ export class UpdaterService {
     const names = new Set()
     try {
       const listed = await this.pluginManager.listBundles?.()
-      for (const bundle of Array.isArray(listed) ? listed : []) {
+      const bundles = Array.isArray(listed) ? listed : []
+      for (const bundle of bundles) {
         if (bundle?.availability === 'installation' && typeof bundle.name === 'string') names.add(bundle.name)
       }
+      // The same inventory answers the running version: an official bundle the
+      // installation supplies follows the Harness release, so one read is enough
+      // and a check never asks the Host twice.
+      const installed = bundles.filter((bundle) => bundle?.availability === 'installation'
+        && typeof bundle.version === 'string')
+      const base = installed.find((bundle) => bundle.name === '@deepseek-ai/dsh-base')
+      const official = installed.find((bundle) => bundle.official === true)
+      const version = (base ?? official)?.version
+      if (typeof version === 'string' && version !== '') this.hostVersion = version
     } catch (error) {
       // A failure is NOT cached. The inventory is stable once read, but a read can
       // fail transiently — at startup, under a file lock, across an HMR restart —
@@ -119,6 +145,67 @@ export class UpdaterService {
     }
     this.shipped = (name) => names.has(name)
     return this.shipped
+  }
+
+  /**
+   * The running DeepSeek Harness version, for judging a release asset.
+   *
+   * The Host exposes no version service to a third-party plugin; the installation
+   * does report the bundles it supplies, and an official bundle's version is the
+   * runtime's. The base bundle decides when it is listed, and any other official
+   * installation bundle is a fallback. An unreadable inventory yields no version,
+   * and a candidate is then judged only by the Host at installation time.
+   * @returns {Promise<string|undefined>} The version, when it is known.
+   */
+  async runtimeVersionOf() {
+    // Reading the inventory is what establishes the version, and a successful
+    // read is cached with the shipped-bundle predicate; a failed one is retried
+    // by the next check instead of leaving the feature blind for the process.
+    await this.installedByHarness()
+    return this.hostVersion
+  }
+
+  /**
+   * Re-state the exact resolutions this updater has recorded.
+   *
+   * A later package operation lets pnpm re-resolve a tarball dependency's URL
+   * back to the moving link. The record this updater keeps is the durable copy
+   * of the verified artifact, so the lockfile is repaired after every operation
+   * the updater runs, not only after the release update itself.
+   * @returns {Promise<void>}
+   */
+  async reassertReleaseResolutions() {
+    const record = await readReleaseRecord(this.profileDir)
+    for (const [name, entry] of Object.entries(record)) {
+      try {
+        const installed = await readInstalledManifest(this.profileDir, name)
+        if (installed.name !== name || installed.version !== entry.version) continue
+        const manifest = await readManifest(this.profileDir)
+        if (manifest?.dependencies?.[name] !== entry.spec) continue
+        if (typeof entry.treeDigest === 'string') {
+          const tree = await treeDigestOfDirectory(join(this.profileDir, 'node_modules', ...name.split('/')))
+          if (tree.ok !== true || tree.digest !== entry.treeDigest) {
+            // The installed bytes changed under the same version/spec. Relabelling
+            // the lockfile with the old provenance would be a false record.
+            this.log.warn?.('Plugin Updater: ' + name + ' no longer matches its recorded artifact; not re-stating the exact resolution')
+            continue
+          }
+        }
+        if (entry.lock !== undefined) {
+          const block = await restoreLockBlocks(this.profileDir, name, entry.lock)
+          if (block.ok !== true) {
+            this.log.warn?.('Plugin Updater: could not restore the recorded lockfile blocks of ' + name + ': ' + block.reason)
+            continue
+          }
+        }
+        const result = typeof entry.file === 'string'
+          ? await writeFileResolution(this.profileDir, name, entry.spec)
+          : await writeExactResolution(this.profileDir, name, entry)
+        if (result.ok !== true) this.log.warn?.('Plugin Updater: re-state refused: ' + result.reason)
+      } catch (error) {
+        this.log.warn?.('Plugin Updater: could not re-state the exact resolution of ' + name, error)
+      }
+    }
   }
 
   /**
@@ -136,12 +223,18 @@ export class UpdaterService {
     // restores to, and the lockfile is the only place it appears.
     attachInstalledCommits(bundles, commits)
     const { ignoredUpdates } = this.config()
+    const runtimeVersion = await this.runtimeVersionOf()
     const result = await runCheck({
       candidates: bundles,
       commits,
       cache: this.cache,
       ignored: ignoredUpdates,
       listVersions: (name) => this.pluginManager.listVersions(name),
+      inspectRelease: (request) => this.releaseInspector({
+        name: request.name,
+        url: request.url,
+        ...runtimeVersion === undefined ? {} : { runtimeVersion },
+      }),
     })
     const reloads = await this.findReloads(bundles)
     this.lastCheck = {
@@ -161,8 +254,12 @@ export class UpdaterService {
    */
   async findReloads(bundles) {
     const { newestModification } = await import('./profile.js')
+    // A local bundle that is not selected is not running, so there is no stale
+    // code to reload and offering one would switch a deselected plugin on.
+    const selected = new Set(await readSelection(this.profileDir).catch(() => []))
     const reloads = []
     for (const bundle of bundles) {
+      if (!selected.has(bundle.name)) continue
       const parsed = /** @type {{kind: string, path?: string}} */ (bundle.parsed)
       if (parsed.kind !== 'local' || parsed.path === undefined) continue
       const newest = await newestModification(parsed.path, ['package.json', 'index.js', 'client.js', 'cordis.patch.yml'])
@@ -269,12 +366,18 @@ export class UpdaterService {
     const candidate = bundles.find((entry) => entry.name === name)
     if (candidate === undefined) throw new Error(`${name} is not an installed plugin candidate`)
     const { ignoredUpdates } = this.config()
+    const runtimeVersion = await this.runtimeVersionOf()
     const result = await runCheck({
       candidates: [candidate],
       commits,
       cache: this.cache,
       ignored: ignoredUpdates,
       listVersions: (bundleName) => this.pluginManager.listVersions(bundleName),
+      inspectRelease: (request) => this.releaseInspector({
+        name: request.name,
+        url: request.url,
+        ...runtimeVersion === undefined ? {} : { runtimeVersion },
+      }),
     })
     if (this.lastCheck === undefined) {
       this.lastCheck = {
@@ -315,7 +418,37 @@ export class UpdaterService {
    * @param {{name?: string, signal?: AbortSignal}} [request] Candidate name and cancellation.
    * @returns {Promise<object>} The outcome for that candidate.
    */
+  /**
+   * Serialize the operations that write the profile.
+   *
+   * The Host's package operations are serialized against each other, but the
+   * updater's own recovery writes happen around them. Running two updater
+   * operations at once would let one recovery race another install, so they are
+   * queued here rather than relying on the package manager's lock alone.
+   * @param {() => Promise<object>} operation The operation.
+   * @returns {Promise<object>} Its result.
+   */
+  serialized(operation) {
+    const run = this.operationQueue.then(operation, operation)
+    this.operationQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /**
+   * Update one installed bundle.
+   * @param {{name?: string, signal?: AbortSignal}} request The candidate.
+   * @returns {Promise<object>} The outcome.
+   */
   async updateOne(request = {}) {
+    return this.serialized(() => this.performUpdateOne(request))
+  }
+
+  /**
+   * Update one installed bundle, already inside the serialized queue.
+   * @param {{name?: string, signal?: AbortSignal}} request The candidate.
+   * @returns {Promise<object>} The outcome.
+   */
+  async performUpdateOne(request = {}) {
     const name = typeof request.name === 'string' ? request.name : ''
     if (name === '') throw new Error('updateOne needs the name of an installed plugin')
     const state = this.candidateState(name)
@@ -344,7 +477,21 @@ export class UpdaterService {
    * @param {{signal?: AbortSignal}} [request] Cancellation.
    * @returns {Promise<{results: object[], cancelled: boolean, skippedIgnored?: number}>} One result per candidate attempted.
    */
+  /**
+   * Update every pending candidate.
+   * @param {{signal?: AbortSignal}} request The queue request.
+   * @returns {Promise<object>} The batch outcome.
+   */
   async updateAll(request = {}) {
+    return this.serialized(() => this.performUpdateAll(request))
+  }
+
+  /**
+   * Update every pending candidate, already inside the serialized queue.
+   * @param {{signal?: AbortSignal}} request The queue request.
+   * @returns {Promise<object>} The batch outcome.
+   */
+  async performUpdateAll(request = {}) {
     if (this.lastCheck === undefined) await this.scheduler.run('startup')
     const pending = [
       ...(this.lastCheck?.updates ?? []),
@@ -412,7 +559,8 @@ export class UpdaterService {
     const bundle = this.lastCheck?.candidates?.find((entry) => entry.name === name)
     if (bundle === undefined) throw new Error(`${name} is not an installed plugin candidate`)
     const kind = /** @type {{kind: string}} */ (bundle.parsed).kind
-    return { name, kind: kind === 'git' ? 'git' : kind === 'local' ? 'local' : 'registry', state: 'update', installed: bundle.version }
+    const normalized = kind === 'git' || kind === 'release' || kind === 'local' ? kind : 'registry'
+    return { name, kind: normalized, state: 'update', installed: bundle.version }
   }
 
   /**
@@ -430,9 +578,72 @@ export class UpdaterService {
       this.emit('plugin-updater/row-phase', { name: item.name, phase })
     }
     const bundle = this.lastCheck?.candidates?.find((entry) => entry.name === item.name)
+    // The profile's own selection decides whether the bundle stays on: an update
+    // never switches on a plugin the user had turned off.
+    let selected = true
+    try {
+      selected = (await readSelection(this.profileDir)).includes(item.name)
+    } catch {
+      // A profile whose selection cannot be read keeps the Host's default.
+    }
     let result
     if (item.kind === 'local') {
-      result = await reloadLocal({ name: item.name, host: this.pluginManager, onPhase: announce })
+      // A local row can go stale between the check and the click: the bundle
+      // may have been deselected, or its files may no longer be newer than this
+      // process. Touching a deselected bundle would switch it on, so both are
+      // checked and the action fails closed.
+      const selected = (await readSelection(this.profileDir)).includes(item.name)
+      if (!selected) {
+        result = {
+          outcome: 'failed',
+          step: 'reload',
+          failure: { code: 'not-selected', diagnostic: 'the local plugin is no longer enabled', restored: true },
+          reason: 'the local plugin is no longer enabled',
+        }
+      } else {
+        const parsed = /** @type {{path?: string}} */ (bundle?.parsed ?? {})
+        const newest = typeof parsed.path === 'string'
+          ? await newestModification(parsed.path, ['package.json', 'index.js', 'client.js', 'cordis.patch.yml'])
+          : undefined
+        result = newest === undefined || newest <= this.hostStart
+          ? {
+            outcome: 'failed',
+            step: 'reload',
+            failure: { code: 'no-changes', diagnostic: 'no newer files were found for this local plugin', restored: true },
+            reason: 'no newer files were found for this local plugin',
+          }
+          : await reloadLocal({ name: item.name, host: this.pluginManager, onPhase: announce })
+      }
+    } else if (item.kind === 'release') {
+      const parsed = /** @type {{url?: string}} */ (bundle?.parsed ?? {})
+      if (typeof parsed.url !== 'string') throw new Error(item.name + ' has no release asset URL to update from')
+      const identity = /** @type {{available?: string, digest?: string, downloadUrl?: string}} */ (state.identity ?? {})
+      if (typeof identity.available !== 'string' || typeof identity.digest !== 'string') {
+        throw new Error(item.name + ' has no verified release target; check again before updating')
+      }
+      const runtimeVersion = await this.runtimeVersionOf()
+      result = await updateRelease({
+        name: item.name,
+        url: parsed.url,
+        saved: bundle?.saved ?? parsed.url,
+        target: {
+          version: identity.available,
+          digest: identity.digest,
+          ...identity.downloadUrl === undefined ? {} : { downloadUrl: identity.downloadUrl },
+        },
+        profileDir: this.profileDir,
+        backupDir: this.backupDir,
+        host: this.pluginManager,
+        ...options.requestId === undefined ? {} : { requestId: options.requestId },
+        ...options.signal === undefined ? {} : { signal: options.signal },
+        onPhase: announce,
+        stage: this.releaseStage,
+        inspect: (request) => this.releaseInspector({
+          ...request,
+          ...runtimeVersion === undefined ? {} : { runtimeVersion },
+          ...options.signal === undefined ? {} : { signal: options.signal },
+        }),
+      })
     } else if (item.kind === 'git') {
       const parsed = /** @type {{repository?: string}} */ (bundle?.parsed ?? {})
       if (parsed.repository === undefined) throw new Error(`${item.name} has no repository to install from`)
@@ -451,6 +662,7 @@ export class UpdaterService {
         // A decision already made reaches the first attempt, so an authorised
         // replay never starts with the install the user rejected.
         initialApproval: options.approvedBuilds,
+        enabled: selected,
         onPhase: announce,
         // Approval is decided against the repositories the user trusted, from
         // the keys the failed run itself reported. A decision already made on
@@ -469,7 +681,7 @@ export class UpdaterService {
         approveBuilds: (keys, spec) => this.pluginManager.installBundle(spec, {
           approvedBuilds: keys,
           saveExact: true,
-          enabled: true,
+          enabled: selected,
           ...options.requestId === undefined ? {} : { requestId: options.requestId },
         }),
       })
@@ -488,6 +700,10 @@ export class UpdaterService {
       })
     }
     this.noteSpecRestore(item.name, result)
+    // Any package operation can let pnpm re-resolve a release tarball back to
+    // the moving link; repairing the recorded exact resolutions here keeps them
+    // durable across the updater's own git, registry and local operations.
+    await this.reassertReleaseResolutions().catch(() => {})
     this.noteRestart(item.name, result)
     this.noteApproval(item, state, result)
     this.noteApprovedBuilds(item, result)
@@ -495,7 +711,7 @@ export class UpdaterService {
     // package manager output the failure produced, and whether the previous
     // version is back in place. The browser renders this instead of inspecting
     // plugin manager payloads.
-    const failure = describeFailure(result)
+    const failure = result?.failure ?? describeFailure(result)
     const output = failure.output
     // The outcome's own reason travels with the diagnosis: it is where the
     // recovery names the spec to reinstall, which no other field carries.
@@ -594,7 +810,7 @@ export class UpdaterService {
    */
   initialStep(kind) {
     if (kind === 'local') return 'reloading'
-    if (kind === 'git') return 'installing'
+    if (kind === 'git' || kind === 'release') return 'installing'
     return 'checking'
   }
 
@@ -663,12 +879,23 @@ export class UpdaterService {
    * @returns {void}
    */
   noteRestart(name, result) {
-    const nested = /** @type {{result?: {result?: {application?: string}, application?: string}, application?: string, restore?: {application?: string}}} */ (result)
+    const nested = /** @type {{
+     *   result?: {result?: {application?: string}, application?: string},
+     *   application?: string,
+     *   restore?: {result?: {application?: string}, application?: string}
+     * }} */ (result)
     // A registry result nests the plugin manager's change under result.result.
-    const application = nested.result?.result?.application
-      ?? nested.result?.application
-      ?? nested.application
-    if (application !== 'restart-required') return
+    // A recovery can itself require a restart, which must be kept even when the
+    // original attempt is reported as failed or cancelled.
+    const applications = [
+      nested.result?.result?.application,
+      nested.result?.application,
+      nested.application,
+      nested.restore?.result?.application,
+      nested.restore?.application,
+      /** @type {{restoreActivation?: {application?: string}}} */ (nested).restoreActivation?.application,
+    ]
+    if (!applications.includes('restart-required')) return
     if (this.restartRequired.includes(name)) return
     this.restartRequired.push(name)
     this.emit('plugin-updater/restart-required', { name })
@@ -852,7 +1079,21 @@ export class UpdaterService {
    * @returns {Promise<{snapshot: object, result?: object}>} The snapshot and, for
    *   an applied decision, the outcome of the installation.
    */
+  /**
+   * Decide a pending build approval.
+   * @param {{name?: string, decision?: string}} request The decision.
+   * @returns {Promise<object>} The resulting snapshot.
+   */
   async decideBuild(request = {}) {
+    return this.serialized(() => this.performDecideBuild(request))
+  }
+
+  /**
+   * Decide a pending build approval, already inside the serialized queue.
+   * @param {{name?: string, decision?: string}} request The decision.
+   * @returns {Promise<object>} The resulting snapshot.
+   */
+  async performDecideBuild(request = {}) {
     const name = typeof request.name === 'string' ? request.name : ''
     const decision = request.decision
     if (name === '') throw new Error('decideBuild needs the name of an installed plugin')
@@ -1106,6 +1347,7 @@ export function apply(ctx, rawConfig, bindOptions = { serviceKey: 'pluginUpdater
   const service = new UpdaterService({
     profileDir,
     cacheDir: join(resolveHome(ctx), 'plugin-updater', 'clones'),
+    backupDir: join(resolveHome(ctx), 'plugin-updater', 'backups'),
     pluginManager: ctx.pluginManager,
     config: () => rowConfig,
     writeConfig: async (next) => {

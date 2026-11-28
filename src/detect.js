@@ -27,7 +27,7 @@ const NO_INSTALLABLE_VERSION = 'no newer published version is installable from h
  * offering it would be an action the host always refuses.
  * @typedef {{
  *   name: string,
- *   kind: 'registry'|'git'|'local',
+ *   kind: 'registry'|'git'|'local'|'release',
  *   state: 'current'|'update'|'blocked'|'unchecked',
  *   installed?: string,
  *   repository?: string,

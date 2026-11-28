@@ -42,7 +42,9 @@ Click the icon or the label.
 
 **Expect a toolbar above the list** with **Check now** and **Update all**. The toolbar stays visible while the list scrolls.
 
-**Expect one flat row per pending plugin**, separated by hairlines, showing the name, a source chip (`GitHub` / `npm` / `Local`), the version change (`0.34.0 → 0.35.0`) or a commit count when the version did not move, a status badge and the row action.
+**Expect one flat row per pending plugin**, separated by hairlines, showing the name, a source chip (`GitHub` / `Release` / `npm` / `Local`), the version change (`0.34.0 → 0.35.0`) or a commit count when the version did not move, a status badge and the row action.
+
+**Expect a plugin installed from a public GitHub release TGZ** to be labelled **Release** and compared by the version inside the asset, not by the release tag. A newer, compatible asset shows `0.1.3 → 0.1.4` and **Update**; an asset that cannot be read shows its own reason and **Try again**, never "unreachable Git repository".
 
 **Expect "Show changes" and "Show output"** on a git row. Open both in a wide panel column: they sit side by side; narrow the panel and they stack, each still scrolling inside the row.
 
@@ -68,15 +70,24 @@ Back on **Updates**, click **Update** on a row and watch closely.
 
 **Expect the finished row to stay** with an **Updated** (or **Failed**) badge and a dismiss control. The next manual check clears it; an automatic check does not.
 
-**Critical check — run this after the update:**
+**Critical check — run this after a git update:**
 
 ```
 grep dsh-kanban ~/.dsh/profiles/web/package.json
 ```
 
-**Expect** exactly `"dsh-kanban": "github:filipeesch/deepseek-harness-kanban"` — **with no `#<sha>` at the end**. A pinned commit here is a serious defect: it would silently stop this plugin from ever detecting a future update.
+**Expect** exactly `"dsh-kanban": "github:filipeesch/deepseek-harness-kanban"` — **with no `#<sha>` at the end** when the profile saved a branch. A pinned commit here is a serious defect: it would silently stop this plugin from ever detecting a future update.
 
 Then let a check run again and confirm the row does **not** come back as pending for the same commit.
+
+**For a release TGZ update**, run:
+
+```
+grep dsh-design ~/.dsh/profiles/web/package.json
+grep -A3 'dsh-design' ~/.dsh/profiles/web/pnpm-lock.yaml
+```
+
+**Expect** the dependency to still be the original `https://github.com/.../releases/latest/download/dsh-design-bundle.tgz` link, and the lockfile entry to name the new version and the release's integrity while keeping that same latest URL. A pinned tag URL there is a defect: the next check would no longer follow new releases.
 
 ## 7. Build approval path
 
@@ -88,15 +99,20 @@ Optional but valuable. Use a git plugin whose installation needs a build script,
 
 ## 8. Restart behaviour
 
-If the panel showed a restart notice after an update, restart DSH and confirm the notice is gone.
+**Expect one of two outcomes, both driven by the Host:**
 
-If no notice appeared, that is also correct: it is shown only when the host actually reports that a restart is required.
+- **Updated** (or **Reloaded** for a local directory) with no banner: the new code is running in this process. Open the browser panel after the update and confirm the row keeps that label until you dismiss it.
+- **Restart required** with the amber banner and the toast sentence: the Host saved the change but cannot apply it live. The row also carries **The Host applies the updated code after a restart.** Restart DSH and confirm the banner is gone.
+
+If no notice appeared, that is also correct: it is shown only when the host actually reports that a restart is required. A release TGZ, git or registry update must never enable HMR or restart DSH to avoid the notice.
 
 ## 9. Failure path
 
 Optional but valuable. Pick a git plugin and temporarily point it at a commit that cannot install, or disconnect the network mid-update.
 
-**Expect:** the row reports **Failed** (nothing was removed, the installed version is left in place) or **Restored** (the previous commit was reinstalled), with the host's code and diagnostic instead of a generic sentence, the output opens by itself, **Copy details** puts that diagnosis on the clipboard, and the plugin still works afterwards. The `package.json` value must again end with no pinned commit.
+**Expect:** the row reports **Failed** (nothing was replaced, the installed version is left in place) or **Restored** (the previous version was reinstalled), with the host's code and diagnostic instead of a generic sentence, the output opens by itself, **Copy details** puts that diagnosis on the clipboard, and the plugin still works afterwards. The `package.json` value must again end with no pinned commit for a branch-tracking git source.
+
+For a release TGZ, the same failure path restores the previous release from `~/.dsh/plugin-updater/backups/`. **Copy details** names that backup when the recovery itself failed. An update that replaces the package and then fails to activate must report **Failed**, never a successful update awaiting restart.
 
 ## What I could not verify
 

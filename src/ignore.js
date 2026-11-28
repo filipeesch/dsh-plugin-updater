@@ -3,15 +3,16 @@
  *
  * A git candidate is ignored by commit, not by version: measured on a real
  * repository, several commits can share one declared version, and ignoring by
- * version would hide a later, different commit. A registry candidate is ignored
- * by version, which is the identity the user actually saw.
+ * version would hide a later, different commit. A registry or release candidate
+ * is ignored by the manifest version, which is the identity the user saw and
+ * which a later release must be able to supersede.
  * @module dsh-plugin-updater/ignore
  */
 
 /**
  * The identity to record when ignoring an update.
  * @param {{
- *   kind: 'git'|'registry'|'local',
+ *   kind: 'git'|'release'|'registry'|'local',
  *   commit?: string,
  *   version?: string
  * }} update The update being ignored.
@@ -23,7 +24,7 @@ export function ignoreIdentity(update) {
     const commit = typeof update.commit === 'string' ? update.commit.trim() : ''
     return commit === '' ? undefined : commit.toLowerCase()
   }
-  if (update.kind === 'registry') {
+  if (update.kind === 'registry' || update.kind === 'release') {
     const version = typeof update.version === 'string' ? update.version.trim() : ''
     return version === '' ? undefined : version
   }
@@ -38,7 +39,7 @@ export function ignoreIdentity(update) {
  * again — that is what makes ignoring temporary rather than permanent.
  * @param {{
  *   name: string,
- *   kind: 'git'|'registry'|'local',
+ *   kind: 'git'|'release'|'registry'|'local',
  *   commit?: string,
  *   version?: string
  * }} update Update being considered.

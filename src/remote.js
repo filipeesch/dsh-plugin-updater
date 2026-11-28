@@ -263,6 +263,7 @@ const Failure = z.object({
   restored: z.boolean(),
   recovery: z.object({ code: z.string().optional(), diagnostic: z.string().optional() }).optional(),
   reason: z.string().optional(),
+  reference: z.string().optional(),
 })
 
 /** One settled candidate recorded while the queue is still running. */
