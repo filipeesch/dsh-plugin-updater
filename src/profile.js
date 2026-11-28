@@ -124,6 +124,141 @@ function commitOf(url) {
 }
 
 /**
+ * The resolution the lockfile recorded for one dependency.
+ *
+ * The saved spec can be a moving link while the lockfile still records the
+ * exact bytes that were installed: its integrity, the tarball it came from, and
+ * the version the package manager resolved. Recovery needs those facts to say
+ * whether a stable source exists and whether the recorded URL is still the
+ * moving one.
+ * @param {string} profileDir Profile directory.
+ * @param {string} packageName Dependency name.
+ * @returns {Promise<{
+ *   found: true, specifier?: string, resolved?: string, integrity?: string,
+ *   tarball?: string, version?: string, moving: boolean
+ * } | {found: false, reason: string}>} The facts, or why there are none.
+ */
+export async function readInstalledResolution(profileDir, packageName) {
+  let text
+  try {
+    text = await readFile(join(profileDir, 'pnpm-lock.yaml'), 'utf8')
+  } catch {
+    return { found: false, reason: 'the profile has no lockfile' }
+  }
+  const lines = text.split('\n')
+  let importer = {}
+  let inImporter = false
+  let importerVersion
+  let current
+  let found
+  let section = ''
+  for (const line of lines) {
+    const top = /^([A-Za-z][A-Za-z-]*):\s*$/.exec(line)
+    if (top !== null) {
+      section = top[1]
+      inImporter = false
+      continue
+    }
+    if (section === 'importers') {
+      const key = /^ {6}(.+):$/.exec(line)
+      if (key !== null) {
+        const name = unquotedKey(key[1])
+        if (name === packageName) {
+          importer = {}
+          inImporter = true
+        } else {
+          inImporter = false
+        }
+        continue
+      }
+      if (!inImporter) continue
+      const field = /^ {8}(specifier|version): (.+)$/.exec(line)
+      if (field !== null) {
+        importer[field[1]] = stripYamlValue(field[2])
+        if (field[1] === 'version') importerVersion = importer.version
+      }
+      continue
+    }
+    if (section === 'packages') {
+      const key = /^ {2}(.+):$/.exec(line)
+      if (key !== null) {
+        // A key closes the entry before it and starts the next one. The matching
+        // entry is kept only once its own fields have been read, so a later
+        // package's resolution can never overwrite it.
+        if (current?.matches === true) found = current
+        const parsed = splitLockfileKey(key[1])
+        const matches = parsed !== undefined && parsed.name === packageName
+          && (importerVersion === undefined || parsed.rest === importerVersion)
+        current = { matches, key: unquotedKey(key[1]), resolution: undefined, version: undefined }
+        continue
+      }
+      if (current?.matches !== true) continue
+      const resolution = /^ {4}resolution: \{(.*)\}$/.exec(line)
+      if (resolution !== null) {
+        current.resolution = resolution[1]
+        continue
+      }
+      const version = /^ {4}version: (.+)$/.exec(line)
+      if (version !== null) current.version = stripYamlValue(version[1])
+    }
+  }
+  if (current?.matches === true) found = current
+  if (found === undefined) return { found: false, reason: 'the lockfile has no resolved entry for ' + packageName }
+  const integrity = found.resolution === undefined ? undefined : /integrity: ([^,\s}]+)/.exec(found.resolution)?.[1]
+  const tarball = found.resolution === undefined ? undefined : /tarball: ([^,}\s]+)/.exec(found.resolution)?.[1]
+  return {
+    found: true,
+    ...importer.specifier === undefined ? {} : { specifier: importer.specifier },
+    ...importer.version === undefined ? {} : { resolved: importer.version },
+    ...integrity === undefined ? {} : { integrity },
+    ...tarball === undefined ? {} : { tarball },
+    ...found.version === undefined ? {} : { version: found.version },
+    moving: typeof tarball === 'string' && /\/releases\/latest\/download\//.test(tarball),
+  }
+}
+
+/**
+ * Remove the quotes a lockfile puts around a scoped key.
+ * @param {string} key Key as written.
+ * @returns {string} The key without surrounding quotes.
+ */
+function unquotedKey(key) {
+  const text = key.trim()
+  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1)
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) return text.slice(1, -1)
+  return text
+}
+
+/**
+ * Remove the quotes a lockfile puts around a scalar value.
+ * @param {string} value Value as written.
+ * @returns {string} The value without surrounding quotes.
+ */
+function stripYamlValue(value) {
+  const text = value.trim()
+  if (text.length >= 2) {
+    const first = text[0]
+    const last = text[text.length - 1]
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) return text.slice(1, -1)
+  }
+  return text
+}
+
+/**
+ * Split a packages key into the package name and the resolved identity.
+ * @param {string} key Key as written, without its trailing colon.
+ * @returns {{name: string, rest: string}|undefined} The split, when it is a key.
+ */
+function splitLockfileKey(key) {
+  const text = unquotedKey(key)
+  const separator = text.startsWith('@')
+    ? text.indexOf('@', text.indexOf('/') + 1)
+    : text.indexOf('@')
+  if (separator <= 0) return undefined
+  return { name: text.slice(0, separator), rest: text.slice(separator + 1) }
+}
+
+/**
  * Whether the package manager's workspace settings mention a package, which
  * tells whether it ever needed a build decision.
  * @param {string} profileDir Profile directory.

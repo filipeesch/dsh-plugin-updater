@@ -36,6 +36,15 @@ const UNIX_PATH = /^(?:~|\/|\.\.?[\\/])/
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
 
 /**
+ * A public GitHub release asset downloaded through the stable latest link.
+ *
+ * This is matched before the hosted-repository rule: the URL belongs to a
+ * repository, but pnpm treats it as a tarball, and cloning it as Git would
+ * report a repository that does not exist.
+ */
+const RELEASE_ASSET = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/latest\/download\/([^/?#]+\.tgz)$/i
+
+/**
  * Strip the user information of an http(s) URL so a token never reaches a
  * display string or a log line.
  * @param {string} value URL or spec.
@@ -61,20 +70,25 @@ export function repositoryIdentity(host, path) {
 /**
  * Read a saved dependency value into its source facts.
  *
- * A value is one of: a registry range (`^1.2.3`, `1.2.3`, `latest`), a git
- * shorthand, a git URL, an scp-like address, a hosted repository URL, or a
- * local path. Anything unrecognised is reported as `unknown` rather than
- * guessed, so an update path is never invented for it.
+ * A value is one of: a registry range (`^1.2.3`, `1.2.3`, `latest`), a public
+ * GitHub release latest-download TGZ, a git shorthand, a git URL, an scp-like
+ * address, a hosted repository URL, or a local path. Anything unrecognised is
+ * reported as `unknown` rather than guessed, so an update path is never
+ * invented for it.
  * @param {string} name The dependency name as the profile keys it.
  * @param {unknown} value The saved value.
  * @returns {{
  *   name: string,
- *   kind: 'registry'|'git'|'local'|'unknown',
+ *   kind: 'registry'|'release'|'git'|'local'|'unknown',
  *   range?: string,
  *   repository?: string,
  *   ref?: string,
- *   path?: string
- * }} Parsed facts; `repository` is `host/owner/repo` in lower case.
+ *   path?: string,
+ *   url?: string,
+ *   asset?: string
+ * }} Parsed facts; `repository` is `host/owner/repo` in lower case. A release
+ *   asset keeps its exact saved `url`, because the moving latest link is what
+ *   makes the update possible.
  */
 export function parseDependency(name, value) {
   const text = typeof value === 'string' ? value.trim() : ''
@@ -83,6 +97,18 @@ export function parseDependency(name, value) {
   const local = LOCAL.exec(text)
   if (local !== null) return { name, kind: 'local', path: local[2] }
   if (WINDOWS_PATH.test(text) || UNIX_PATH.test(text)) return { name, kind: 'local', path: text }
+
+  const release = RELEASE_ASSET.exec(text)
+  if (release !== null) {
+    const [, owner, repository, asset] = release
+    return {
+      name,
+      kind: 'release',
+      repository: repositoryIdentity('github.com', owner + '/' + repository),
+      url: text,
+      asset,
+    }
+  }
 
   const shorthand = SHORTHAND.exec(text)
   if (shorthand !== null) {

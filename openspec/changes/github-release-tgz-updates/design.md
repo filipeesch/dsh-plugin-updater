@@ -1,0 +1,30 @@
+# Design
+
+## Context
+
+See [the proposal](./proposal.md). The saved dependency, installed manifest, and pnpm lockfile are separate facts. The Plugin Manager already installs tarballs and reports native activation; its registry-update API cannot select a release asset. Git and registry already call the manager; the local action toggles the existing bundle and currently returns a generic reload success even when the Host reports restart required.
+
+## Goals / Non-Goals
+
+**Goals:** Bind a user action to the inspected artifact, retain a usable rollback source, and expose the Host's actual activation outcome uniformly.
+
+**Non-Goals:** A new updater framework, a second HMR implementation, a new browser layout, or support for arbitrary archive URLs.
+
+## Decisions
+
+1. **Separate release-asset origin from Git.** Classify the exact public GitHub latest-download route before broad HTTP Git matching. Resolve the matching asset through the published latest release or the validated GitHub redirect chain. Do not use a Git clone, tag-derived SemVer, or registry lookup by name: none describes the tarball's contents. Inspect only the archive manifest without executing package code. Reuse the same check for refresh and retry, and use the installed and candidate manifest versions for comparison/ignore state.
+2. **Bind application to verified bytes.** Carry a release-specific asset reference and a content digest from check to apply, not a short-lived signed URL. Revalidate the current source and target before mutation, and install the verified bytes or an equivalently integrity-bound source through the Plugin Manager. If the asset is missing, replaced, or can no longer be verified, require a fresh check. Keep the stable URL in the dependency manifest while preserving the exact installed resolution and integrity in the lockfile; record the exact artifact in an updater-owned record and re-state it after the updater's own package operations, then verify a frozen install with an empty store resolves the same target even after the moving link advances. Download the checked bytes once, verify them against the inspected digest, stage them at a content-addressed per-package path, and install that staged archive with activation deferred; verify the installed tree digest and version against the staged archive, and only then ask the Host to enable the bundle. Prefer the existing saved-spec restoration pattern where appropriate, but do not assume editing just the manifest is sufficient for a tarball.
+3. **Establish recovery before replacement, publishing the verified recovery archive under an immutable content-addressed name; never overwrite an archive a lockfile or recovery record already references.** Use the installed lockfile resolution and integrity to identify a verified previous artifact (from an exact source or trusted local package-manager data). A moving lockfile URL is not proof that the old bytes can still be retrieved; if necessary, locate the matching historical asset and verify it against installed facts and recorded integrity. Do not guess a tag from the installed version. Do not replace the bundle if the previous release cannot be recovered safely. Preserve its original enabled state. If necessary, remove an already-installed bundle and retry with the manager; an unrelated failure must not trigger deletion of the working package. After a failed or cancelled change that modified the installation, recover the original artifact and stable saved source or report both failures. A failure to load code can occur after the package manager has succeeded; include that boundary in the recovery tests.
+4. **Use the Host's activation result.** Reuse the official Plugin Manager path for tarball, Git and registry. For a local directory, use the manager's profile activation without package installation and settle from its reported result. Project the activation outcome for the row and completion notice from the Host's result, independently of the disk version. Report a successful change pending activation as restart-required only when the Host says so; keep the Host's activation failure and diagnostics distinct from that state, including a restart the recovery itself requests. Do not enable HMR, restart the Host, or enable an intentionally disabled package as a side effect. Serialize the updater's own profile-writing operations so a recovery cannot race another install.
+5. **Reuse the panel.** Use its source chip, version fields, Update/Retry/Reload actions, and existing settled and restart surfaces. Preserve existing wide and narrow layout behavior; do not add breakpoints. Verify the release row, applied, restart-pending and failure states. No approved visual design reference; this is a functional change.
+
+## Risks / Trade-offs
+
+- Remote redirects, large archives or ambiguous metadata → restrict the release flow to approved HTTPS GitHub origins, validate every redirect, bound request time and archive processing, and read the manifest without extracting a filesystem tree. Do not expose signed download URLs or credentials in logs or panel data.
+- GitHub unavailable, throttled or missing the selected asset → surface a retryable per-candidate diagnostic, without interrupting other sources. Avoid unbounded request fan-out and storage.
+- Partial activation and package replacement → preserve existing manager cancellation and build-approval behavior, refuse destructive replacement without a verified recovery target, and report failed recovery rather than claiming the previous code is running.
+- HMR can decline a module change even when enabled → prefer the Host's result to inferring success or restarting. Capture runtime evidence in the same DSH process, not just a changed package manifest.
+
+## Migration Plan
+
+No profile migration. Existing matching URLs become candidates on the next check. In an isolated profile confirm the existing 0.1.3 source resolves to the 0.1.4 artifact while the saved dependency remains on latest and the installed version remains pinned by lockfile resolution. Updater rollback does not require changing that source.

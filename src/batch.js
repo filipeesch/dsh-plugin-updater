@@ -14,7 +14,7 @@
  * not yet started, because the user's intent when cancelling a batch is to stop
  * the batch, not to skip one item.
  * @param {{
- *   items: readonly {name: string, kind: 'registry'|'git'|'local'}[],
+ *   items: readonly {name: string, kind: 'registry'|'git'|'release'|'local'}[],
  *   run: (item: object) => Promise<{outcome: string} & object>,
  *   signal?: AbortSignal,
  *   onResult?: (name: string, result: object) => void
@@ -52,11 +52,11 @@ export async function runBatch(input) {
 
 /**
  * Sort rank of a candidate kind: lower runs first.
- * @param {'registry'|'git'|'local'} kind Candidate kind.
+ * @param {'registry'|'git'|'release'|'local'} kind Candidate kind.
  * @returns {number} The rank.
  */
 function rank(kind) {
   if (kind === 'registry') return 0
-  if (kind === 'git') return 1
+  if (kind === 'git' || kind === 'release') return 1
   return 2
 }

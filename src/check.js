@@ -5,6 +5,7 @@
  */
 
 import { checkGit, checkRegistry } from './detect.js'
+import { checkRelease } from './release.js'
 import { isIgnored } from './ignore.js'
 import { pendingTotal } from './version.js'
 
@@ -20,9 +21,13 @@ import { pendingTotal } from './version.js'
  *   commits: Map<string, string>,
  *   cache: import('./clone-cache.js').CloneCache,
  *   listVersions: (name: string) => Promise<object>,
+ *   inspectRelease?: (request: {name: string, url: string}) => Promise<object>,
  *   remoteHead?: (url: string) => Promise<object>,
- *   ignored?: readonly {name: string, identity: string}[]
- * }} input Candidates and host capabilities.
+ *   ignored?: readonly {name: string, identity: string}[],
+ *   releaseConcurrency?: number
+ * }} input Candidates and host capabilities. The release inspections are the
+ *   ones that download; at most `releaseConcurrency` (default 2) run at once,
+ *   while every other candidate keeps running in parallel.
  * @returns {Promise<{
  *   states: object[],
  *   updates: object[],
@@ -35,21 +40,36 @@ import { pendingTotal } from './version.js'
  */
 export async function runCheck(input) {
   const ignored = input.ignored ?? []
-  const states = await Promise.all(input.candidates.map(async (candidate) => {
-    try {
-      return await checkOne(input, candidate)
-    } catch (error) {
-      // `Promise.all` propagates a rejection, so an uncontained throw here would
-      // discard every other candidate's result rather than one.
-      return {
-        name: candidate.name,
-        kind: kindOf(candidate),
-        state: 'unchecked',
-        reason: error instanceof Error ? error.message : String(error),
-        ...candidate.version === undefined ? {} : { installed: candidate.version },
-      }
-    }
+  const releaseConcurrency = Number.isInteger(input.releaseConcurrency) && input.releaseConcurrency > 0
+    ? input.releaseConcurrency
+    : 2
+  const states = new Array(input.candidates.length)
+  const releases = []
+  const others = []
+  input.candidates.forEach((candidate, index) => {
+    if (kindOf(candidate) === 'release') releases.push(index)
+    else others.push(index)
+  })
+  // A check runs its candidates together, but release inspection downloads and
+  // decompresses archives: an unbounded fan-out there would let many large
+  // assets run at once. The other sources keep their previous parallel path.
+  await Promise.all(others.map(async (index) => {
+    states[index] = await containedCheck(input, input.candidates[index])
   }))
+  let nextRelease = 0
+  const releaseWorker = async () => {
+    while (true) {
+      const at = nextRelease
+      nextRelease += 1
+      if (at >= releases.length) return
+      const index = releases[at]
+      states[index] = await containedCheck(input, input.candidates[index])
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(releaseConcurrency, releases.length) },
+    releaseWorker,
+  ))
 
   const updates = []
   const blocked = []
@@ -85,6 +105,29 @@ export async function runCheck(input) {
 }
 
 /**
+ * Check one candidate, containing a rejection as that candidate's own failure.
+ *
+ * `Promise.all` propagates a rejection, so an uncontained throw would discard
+ * every other candidate's result rather than one.
+ * @param {object} input Candidates and host capabilities.
+ * @param {{name: string, version?: string, parsed: object}} candidate One candidate.
+ * @returns {Promise<object>} Its state.
+ */
+async function containedCheck(input, candidate) {
+  try {
+    return await checkOne(input, candidate)
+  } catch (error) {
+    return {
+      name: candidate.name,
+      kind: kindOf(candidate),
+      state: 'unchecked',
+      reason: error instanceof Error ? error.message : String(error),
+      ...candidate.version === undefined ? {} : { installed: candidate.version },
+    }
+  }
+}
+
+/**
  * Check one candidate along the path its source implies.
  * @param {object} input Candidates and host capabilities.
  * @param {{name: string, version?: string, parsed: object}} candidate One candidate.
@@ -97,6 +140,17 @@ async function checkOne(input, candidate) {
       name: candidate.name,
       installed: candidate.version,
       listVersions: input.listVersions,
+    })
+  }
+  if (parsed.kind === 'release' && typeof (/** @type {{url?: string}} */ (parsed)).url === 'string') {
+    return checkRelease({
+      name: candidate.name,
+      url: /** @type {{url: string}} */ (parsed).url,
+      installed: candidate.version,
+      .../** @type {{repository?: string}} */ (parsed).repository === undefined
+        ? {}
+        : { repository: /** @type {{repository: string}} */ (parsed).repository },
+      inspect: input.inspectRelease ?? (async () => ({ ok: false, reason: 'release asset checks are unavailable in this profile' })),
     })
   }
   if (parsed.kind === 'git' && parsed.repository !== undefined) {
@@ -120,11 +174,14 @@ async function checkOne(input, candidate) {
 /**
  * The candidate kind, for a failure that happened before one was established.
  * @param {{parsed?: unknown}} candidate One candidate.
- * @returns {'git'|'registry'|'local'} The kind.
+ * @returns {'git'|'release'|'registry'|'local'} The kind.
  */
 function kindOf(candidate) {
   const kind = typeof candidate.parsed === 'object' && candidate.parsed !== null
     ? /** @type {{kind?: unknown}} */ (candidate.parsed).kind
     : undefined
-  return kind === 'git' ? 'git' : kind === 'local' ? 'local' : 'registry'
+  if (kind === 'git') return 'git'
+  if (kind === 'release') return 'release'
+  if (kind === 'local') return 'local'
+  return 'registry'
 }

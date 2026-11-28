@@ -253,6 +253,7 @@ window.__ModuleLoader__.load({
         restored: z.boolean(),
         recovery: z.object({ code: z.string().optional(), diagnostic: z.string().optional() }).optional(),
         reason: z.string().optional(),
+        reference: z.string().optional(),
       })
 
       const RunResult = z.object({
@@ -453,6 +454,7 @@ window.__ModuleLoader__.load({
       'phase.reloaded': 'Reloaded',
       'phase.reloading': 'Reloading',
       'phase.removing': 'Removing',
+      'phase.restartRequired': 'Restart required',
       'phase.restored': 'Restored',
       'phase.restoring': 'Restoring',
       'phase.running': 'Working',
@@ -472,11 +474,13 @@ window.__ModuleLoader__.load({
       'row.notesUnavailable': 'Changes could not be loaded: {{reason}}',
       'row.reload': 'Reload',
       'row.reloadHint': 'Files changed after the application started.',
+      'row.restartHint': 'The Host applies the updated code after a restart.',
       'row.retry': 'Try again',
       'row.showNotes': 'Show changes',
       'row.showOutput': 'Show output',
       'row.sourceGit': 'GitHub',
       'row.sourceLocal': 'Local',
+      'row.sourceRelease': 'Release',
       'row.sourceRegistry': 'npm',
       'row.specRestoreFailed': 'The saved version could not be reset, so this plugin may stop reporting updates: {{reason}}',
       'row.trust': 'Trust this repository',
@@ -532,6 +536,28 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Whether a settled result waits for a restart.
+     *
+     * The Host reports this itself, at the top level of an installation change
+     * or one level deeper on a registry update; only its own field decides it.
+     * @param {object|undefined} result Outcome.
+     * @returns {boolean} True when the Host reported restart-required.
+     */
+    function isRestartRequired(result) {
+      // A recovery can require a restart of its own; the notice must survive a
+      // failed or cancelled attempt that put the previous package back.
+      // A failed target application must not mask the recovery's own result:
+      // the recovery can apply live, require a restart, or fail to activate.
+      const target = result?.result?.result?.application
+        ?? result?.result?.application
+        ?? result?.application
+      const recovery = result?.restoreActivation?.application
+        ?? result?.restore?.result?.application
+        ?? result?.restore?.application
+      return target === 'restart-required' || recovery === 'restart-required'
+    }
+
+    /**
      * The source chip label for one row.
      * @param {object} row Row model.
      * @param {(key: string, vars?: object) => string} translate String lookup.
@@ -540,6 +566,7 @@ window.__ModuleLoader__.load({
     function sourceLabel(row, translate) {
       if (row.kind === 'registry') return translate('row.sourceRegistry')
       if (row.kind === 'git') return translate('row.sourceGit')
+      if (row.kind === 'release') return translate('row.sourceRelease')
       if (row.kind === 'local') return translate('row.sourceLocal')
       return ''
     }
@@ -603,6 +630,11 @@ window.__ModuleLoader__.load({
       if (row.state === 'queued') return { tone: 'muted', label: translate('phase.queued') }
       if (row.state === 'settled' || row.state === 'failed') {
         const outcome = row.outcome
+        // Applied code and code that only loads after a restart are different
+        // answers, and the Host's own report is what tells them apart.
+        if (row.restart === true && (outcome === 'updated' || outcome === 'reloaded')) {
+          return { tone: 'warn', label: translate('phase.restartRequired') }
+        }
         const tone = outcome === 'failed'
           ? 'error'
           : outcome === 'needsApproval' || outcome === 'restored'
@@ -632,7 +664,9 @@ window.__ModuleLoader__.load({
       const rows = []
       const trusted = new Set((state.trustedRepositories ?? []).map((entry) => String(entry).toLowerCase()))
       const pinned = new Map((state.specRestoreFailed ?? []).map((entry) => [entry.name, entry.reason]))
+      const restarting = new Set(state.restartRequired ?? [])
       const warn = (name) => (pinned.has(name) ? { specRestoreFailed: pinned.get(name) } : {})
+      const restart = (name) => (restarting.has(name) ? { restart: true } : {})
       const isTrusted = (repository) => typeof repository === 'string' && trusted.has(repository.toLowerCase())
       for (const update of state.updates ?? []) {
         rows.push({
@@ -648,6 +682,7 @@ window.__ModuleLoader__.load({
           trusted: isTrusted(update.repository),
           state: 'idle',
           ...warn(update.name),
+          ...restart(update.name),
         })
       }
       for (const reload of state.reloads ?? []) {
@@ -659,6 +694,7 @@ window.__ModuleLoader__.load({
           trusted: false,
           state: 'idle',
           ...warn(reload.name),
+          ...restart(reload.name),
         })
       }
       // Newer versions exist but none can run here: the row explains that
@@ -674,6 +710,7 @@ window.__ModuleLoader__.load({
           reason: blocked.reason,
           state: 'blocked',
           ...warn(blocked.name),
+          ...restart(blocked.name),
         })
       }
       for (const failed of state.unchecked ?? []) {
@@ -687,6 +724,7 @@ window.__ModuleLoader__.load({
           reason: failed.reason,
           state: 'failed-check',
           ...warn(failed.name),
+          ...restart(failed.name),
         })
       }
       return rows
@@ -742,6 +780,7 @@ window.__ModuleLoader__.load({
         trusted: row.trusted,
         reason: row.reason,
         specRestoreFailed: row.specRestoreFailed,
+        restart: row.restart,
       }
     }
 
@@ -752,8 +791,9 @@ window.__ModuleLoader__.load({
      * @param {object[]} approvals Pending approvals.
      * @returns {object} The merged row.
      */
-    function mergeRow(row, attempt, approvals) {
+    function mergeRow(row, attempt, approvals, restartRequired = []) {
       const approval = approvals.find((entry) => entry.name === row.name)
+      const restarting = restartRequired.includes(row.name)
       if (attempt === undefined) {
         // A blocked or failed-check row describes the detection itself, not an
         // attempt, so it keeps its state instead of becoming actionable.
@@ -769,10 +809,16 @@ window.__ModuleLoader__.load({
           output: attempt.output,
           approval,
           specRestoreFailed: attempt.specRestoreFailed ?? row.specRestoreFailed,
+          restart: attempt.restart === true || identity.restart === true || restarting,
         }
       }
       if (attempt.state === 'queued') {
-        return { ...identity, state: 'queued', approval }
+        return {
+          ...identity,
+          state: 'queued',
+          approval,
+          restart: attempt.restart === true || identity.restart === true || restarting,
+        }
       }
       // A detection result that is not an action supersedes the settled attempt:
       // the attempt describes a target that is no longer the offered one, and
@@ -800,6 +846,7 @@ window.__ModuleLoader__.load({
         failure: attempt.failure ?? row.failure,
         approval,
         specRestoreFailed: attempt.specRestoreFailed === undefined ? row.specRestoreFailed : attempt.specRestoreFailed,
+        restart: attempt.restart === true || identity.restart === true || restarting,
       }
     }
 
@@ -859,6 +906,7 @@ window.__ModuleLoader__.load({
       if (typeof failure.code === 'string') lines.push('code: ' + failure.code)
       if (typeof failure.diagnostic === 'string') lines.push('diagnostic: ' + failure.diagnostic)
       if (failure.restored !== undefined) lines.push('restored: ' + (failure.restored ? 'yes' : 'no'))
+      if (typeof failure.reference === 'string') lines.push('backup: ' + failure.reference)
       if (failure.recovery !== undefined) {
         const recovery = [failure.recovery.code, failure.recovery.diagnostic].filter((part) => typeof part === 'string' && part !== '')
         lines.push('recovery: reinstall failed' + (recovery.length === 0 ? '' : ': ' + recovery.join(': ')))
@@ -901,17 +949,17 @@ window.__ModuleLoader__.load({
      * @param {string} phase Current panel phase.
      * @returns {object[]} The merged rows.
      */
-    function rowsOf(baseRows, session, approvals, phase) {
+    function rowsOf(baseRows, session, approvals, phase, restartRequired = []) {
       const rows = []
       const seen = new Set()
       for (const row of baseRows) {
         seen.add(row.name)
-        rows.push(mergeRow(row, session.attempts[row.name], approvals))
+        rows.push(mergeRow(row, session.attempts[row.name], approvals, restartRequired))
       }
       for (const [name, attempt] of Object.entries(session.attempts)) {
         if (seen.has(name)) continue
         const row = attempt.row ?? session.rowCache?.[name] ?? { name, kind: 'unknown', action: 'update', state: 'idle', trusted: false }
-        rows.push(mergeRow(row, attempt, approvals))
+        rows.push(mergeRow(row, attempt, approvals, restartRequired))
       }
       // Dismissal applies to the offered update, not to the plugin: a later,
       // different update for the same name must be able to appear again.
@@ -976,7 +1024,7 @@ window.__ModuleLoader__.load({
      */
     function initialStep(row) {
       if (row.kind === 'local') return 'reloading'
-      if (row.kind === 'git') return 'installing'
+      if (row.kind === 'git' || row.kind === 'release') return 'installing'
       return 'checking'
     }
 
@@ -1063,6 +1111,7 @@ window.__ModuleLoader__.load({
           needsApproval: Array.isArray(result?.needsApproval) ? result.needsApproval : source.needsApproval,
           failure: typeof result?.failure === 'object' && result.failure !== null ? result.failure : source.failure,
           specRestoreFailed: result?.specRestoreFailed,
+          restart: source.restart === true || isRestartRequired(result),
           // A run record carries the output inside the failure on paths where
           // only the diagnosis was recorded; either shape fills the row.
           output: normalizeOutput(result?.output ?? result?.failure?.output, attempt?.output),
@@ -1333,15 +1382,12 @@ window.__ModuleLoader__.load({
                 : outcome === 'cancelled'
                   ? translate('notice.cancelled', { name })
                   : translate('notice.failed', { name })
-        const application = result?.result?.result?.application
-          ?? result?.result?.application
-          ?? result?.application
         return {
           id: ++sequence,
           tone,
           text,
           detail: typeof result?.reason === 'string' ? result.reason : undefined,
-          restart: application === 'restart-required',
+          restart: isRestartRequired(result),
         }
       }
 
@@ -1359,13 +1405,7 @@ window.__ModuleLoader__.load({
         const failed = entries.some((entry) => entry.outcome === 'failed')
         const needs = entries.some((entry) => entry.outcome === 'needsApproval' || entry.outcome === 'restored')
         const cancelled = result?.cancelled === true || entries.some((entry) => entry.outcome === 'cancelled')
-        const restart = (result?.results ?? []).some((entry) => {
-          const outcome = entry.result ?? {}
-          const application = outcome.result?.result?.application
-            ?? outcome.result?.application
-            ?? outcome.application
-          return application === 'restart-required'
-        })
+        const restart = (result?.results ?? []).some((entry) => isRestartRequired(entry.result ?? {}))
         const tone = failed ? 'error' : needs ? 'warning' : cancelled ? 'info' : 'success'
         return {
           id: ++sequence,
@@ -1824,7 +1864,7 @@ window.__ModuleLoader__.load({
       /** @returns {object} The immutable view components render. */
       function buildView() {
         const session = sessionState()
-        const rows = rowsOf(base.rows, session, base.approvals ?? [], phase)
+        const rows = rowsOf(base.rows, session, base.approvals ?? [], phase, base.restartRequired ?? [])
         const pending = rows.filter((row) => (row.action === 'update' || row.action === 'reload')
           && row.state === 'idle' && row.approval === undefined)
         // The total follows the rows the user can actually act on. A blocked
@@ -2528,6 +2568,9 @@ window.__ModuleLoader__.load({
         : undefined
       return h(React.Fragment, null,
         row.kind === 'local' && row.state === 'idle' ? h('p', { className: 'updater-hint' }, t('row.reloadHint')) : null,
+        row.restart === true && (row.state === 'settled' || row.state === 'failed')
+          ? h('p', { className: 'updater-hint' }, t('row.restartHint'))
+          : null,
         line === undefined ? null : h('p', {
           className: row.state === 'failed-check' ? 'updater-hint updater-error-text' : 'updater-hint',
         }, line),
@@ -2898,6 +2941,8 @@ window.__ModuleLoader__.load({
       headerOf,
       stepLabel,
       outcomeLabel,
+      isRestartRequired,
+      sourceLabel,
       versionLine,
       formatClock,
       diagnosisLine,
